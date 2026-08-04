@@ -340,6 +340,9 @@
 
         <!-- Controls -->
         <div class="flex items-center gap-2">
+            <!-- Auth Pill / Sign In Container -->
+            <div id="auth-header-container" class="flex items-center gap-2"></div>
+
             <button onclick="toggleDarkMode()"
                 class="p-2 rounded-full text-slate-500 hover:text-vibrant-blue hover:bg-slate-100 dark:text-slate-400 dark:hover:text-primary-dark dark:hover:bg-slate-800/50 transition-all active:scale-95 flex items-center justify-center"
                 title="Toggle Theme">
@@ -968,6 +971,10 @@
             showThinkingState();
 
             if (isStreamlit) {
+                const userToken = localStorage.getItem('netassist_session_token') || '';
+                const username = currentUser ? currentUser.username : 'guest';
+                const role = currentUser ? currentUser.role : 'user';
+
                 if (fileToUpload) {
                     const reader = new FileReader();
                     reader.onload = function (e) {
@@ -981,6 +988,9 @@
 
                         sendToStreamlit({
                             query: query,
+                            userToken: userToken,
+                            username: username,
+                            role: role,
                             fileBase64: base64String,
                             fileName: fileToUpload.name,
                             timestamp: Date.now()
@@ -990,6 +1000,9 @@
                 } else {
                     sendToStreamlit({
                         query: query,
+                        userToken: userToken,
+                        username: username,
+                        role: role,
                         timestamp: Date.now()
                     });
                 }
@@ -1012,6 +1025,7 @@
 
                     const response = await fetch('/api/v1/chat/file', {
                         method: 'POST',
+                        headers: getAuthHeaders(),
                         body: formPayload
                     });
 
@@ -1026,9 +1040,9 @@
                     const sliceHistory = conversationHistory.slice(0, -1);
                     const response = await fetch('/api/v1/chat', {
                         method: 'POST',
-                        headers: {
+                        headers: getAuthHeaders({
                             'Content-Type': 'application/json'
-                        },
+                        }),
                         body: JSON.stringify({
                             userQuery: query,
                             chatHistory: sliceHistory
@@ -1076,8 +1090,8 @@
             }
         }
 
-        // Local Storage Session Management
-        function saveCurrentSession() {
+        // Local Storage & Backend Per-Account Session Management
+        async function saveCurrentSession() {
             if (conversationHistory.length === 0) return;
 
             // Generate a simple title based on first query
@@ -1088,8 +1102,9 @@
             const currentSessionId = sessionStorage.getItem('currentSessionId') || Date.now().toString();
             sessionStorage.setItem('currentSessionId', currentSessionId);
 
-            // Find existing session list
-            let sessions = JSON.parse(localStorage.getItem('netsol_rag_sessions') || '[]');
+            // 1. Local Storage fallback
+            const storageKey = currentUser ? `netsol_rag_sessions_${currentUser.username}` : 'netsol_rag_sessions_guest';
+            let sessions = JSON.parse(localStorage.getItem(storageKey) || '[]');
             const existingIndex = sessions.findIndex(s => s.id === currentSessionId);
 
             const sessionData = {
@@ -1105,16 +1120,55 @@
                 sessions.unshift(sessionData);
             }
 
-            localStorage.setItem('netsol_rag_sessions', JSON.stringify(sessions));
+            localStorage.setItem(storageKey, JSON.stringify(sessions));
+
+            // 2. Persistent Backend User Account DB Sync
+            if (currentUser && currentUser.username !== 'guest') {
+                try {
+                    await fetch('/api/v1/user/chats', {
+                        method: 'POST',
+                        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({
+                            chatId: currentSessionId,
+                            title: chatTitle,
+                            history: conversationHistory
+                        })
+                    });
+                } catch (err) {
+                    console.warn("[Backend Save Chat Error]", err);
+                }
+            }
+
             loadSavedConversations();
         }
 
-        function loadSavedConversations() {
-            let sessions = JSON.parse(localStorage.getItem('netsol_rag_sessions') || '[]');
+        async function loadSavedConversations() {
             historyList.innerHTML = "";
+            let sessions = [];
+
+            // Fetch from user account backend DB if logged in
+            if (currentUser && currentUser.username !== 'guest') {
+                try {
+                    const res = await fetch('/api/v1/user/chats', { headers: getAuthHeaders() });
+                    if (res.ok) {
+                        const data = await res.json();
+                        if (data.chats) {
+                            sessions = data.chats;
+                        }
+                    }
+                } catch (err) {
+                    console.warn("[Fetch User Chats Error]", err);
+                }
+            }
+
+            // Fallback to local storage
+            if (sessions.length === 0) {
+                const storageKey = currentUser ? `netsol_rag_sessions_${currentUser.username}` : 'netsol_rag_sessions_guest';
+                sessions = JSON.parse(localStorage.getItem(storageKey) || '[]');
+            }
 
             if (sessions.length === 0) {
-                historyList.innerHTML = `<p class="text-sm text-slate-400 text-center py-8">No past chats in this session.</p>`;
+                historyList.innerHTML = `<p class="text-sm text-slate-400 text-center py-8">No past chats saved for this account.</p>`;
                 return;
             }
 
@@ -1124,7 +1178,7 @@
                 item.innerHTML = `
                     <div class="flex-1 truncate pr-2" onclick="restoreSession('${session.id}')">
                         <p class="text-sm font-semibold truncate text-slate-800 dark:text-slate-200">${escapeHtml(session.title)}</p>
-                        <p class="text-[10px] text-slate-400 font-mono mt-0.5">${new Date(session.updatedAt).toLocaleDateString()}</p>
+                        <p class="text-[10px] text-slate-400 font-mono mt-0.5">${new Date(session.updatedAt || Date.now()).toLocaleDateString()}</p>
                     </div>
                     <button onclick="deleteSession('${session.id}', event)" class="p-1 rounded hover:bg-red-50 text-slate-400 hover:text-red-600 dark:hover:bg-red-950/20 opacity-0 group-hover:opacity-100 transition-opacity" title="Delete record">
                         <span class="material-symbols-outlined text-sm font-bold">delete</span>
@@ -1134,8 +1188,22 @@
             });
         }
 
-        function restoreSession(id) {
-            let sessions = JSON.parse(localStorage.getItem('netsol_rag_sessions') || '[]');
+        async function restoreSession(id) {
+            let sessions = [];
+            if (currentUser && currentUser.username !== 'guest') {
+                try {
+                    const res = await fetch('/api/v1/user/chats', { headers: getAuthHeaders() });
+                    if (res.ok) {
+                        const data = await res.json();
+                        sessions = data.chats || [];
+                    }
+                } catch (err) {}
+            }
+            if (sessions.length === 0) {
+                const storageKey = currentUser ? `netsol_rag_sessions_${currentUser.username}` : 'netsol_rag_sessions_guest';
+                sessions = JSON.parse(localStorage.getItem(storageKey) || '[]');
+            }
+
             const session = sessions.find(s => s.id === id);
 
             if (session) {
@@ -1155,11 +1223,22 @@
             }
         }
 
-        function deleteSession(id, event) {
-            event.stopPropagation();
-            let sessions = JSON.parse(localStorage.getItem('netsol_rag_sessions') || '[]');
+        async function deleteSession(id, event) {
+            if (event) event.stopPropagation();
+
+            if (currentUser && currentUser.username !== 'guest') {
+                try {
+                    await fetch(`/api/v1/user/chats/${id}`, {
+                        method: 'DELETE',
+                        headers: getAuthHeaders()
+                    });
+                } catch (err) {}
+            }
+
+            const storageKey = currentUser ? `netsol_rag_sessions_${currentUser.username}` : 'netsol_rag_sessions_guest';
+            let sessions = JSON.parse(localStorage.getItem(storageKey) || '[]');
             sessions = sessions.filter(s => s.id !== id);
-            localStorage.setItem('netsol_rag_sessions', JSON.stringify(sessions));
+            localStorage.setItem(storageKey, JSON.stringify(sessions));
 
             // If deleting current session, reset
             const currentSessionId = sessionStorage.getItem('currentSessionId');
@@ -1381,7 +1460,485 @@
             }
             requestAnimationFrame(render);
         }
+
+        // =====================================================================
+        // AUTHENTICATION & ADMIN DASHBOARD ENGINE
+        // =====================================================================
+        let currentUser = null;
+
+        function getAuthHeaders(extraHeaders = {}) {
+            const token = localStorage.getItem('netassist_session_token');
+            const headers = { ...extraHeaders };
+            if (token) {
+                headers['Authorization'] = `Bearer ${token}`;
+                headers['X-Session-Token'] = token;
+            }
+            return headers;
+        }
+
+        async function checkAuthStatus() {
+            try {
+                const res = await fetch('/api/v1/auth/me', { headers: getAuthHeaders() });
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data.authenticated) {
+                        currentUser = data;
+                        renderAuthHeader();
+                        return;
+                    }
+                }
+            } catch (err) {
+                console.warn("[Auth Check Error]", err);
+            }
+            currentUser = null;
+            renderAuthHeader();
+        }
+
+        function renderAuthHeader() {
+            const container = document.getElementById('auth-header-container');
+            if (!container) return;
+
+            if (currentUser) {
+                const isAdmin = currentUser.role === 'admin';
+                container.innerHTML = `
+                    <div class="flex items-center gap-1.5 bg-slate-100/90 dark:bg-slate-800/90 p-1 pl-2.5 pr-1.5 rounded-full border border-slate-300 dark:border-slate-700/60 shadow-sm text-xs font-semibold">
+                        <span class="material-symbols-outlined text-sm text-primary dark:text-primary-dark">account_circle</span>
+                        <span class="text-slate-800 dark:text-slate-100 font-bold max-w-[100px] truncate">${escapeHtml(currentUser.username)}</span>
+                        <span class="px-1.5 py-0.5 rounded-full text-[10px] uppercase tracking-wider font-mono ${isAdmin ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30 font-bold' : 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border border-slate-500/30'}">
+                            ${currentUser.role}
+                        </span>
+                        ${isAdmin ? `
+                            <button onclick="openAdminDashboardModal()" class="ml-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-gradient-to-r from-primary to-vibrant-blue text-white hover:opacity-90 transition-all shadow-xs flex items-center gap-1">
+                                <span class="material-symbols-outlined text-xs">dashboard</span> Dashboard
+                            </button>
+                        ` : ''}
+                        <button onclick="handleLogout()" class="p-1 rounded-full hover:bg-red-500/10 text-slate-400 hover:text-red-500 transition-colors ml-0.5" title="Sign Out">
+                            <span class="material-symbols-outlined text-xs">logout</span>
+                        </button>
+                    </div>
+                `;
+            } else {
+                container.innerHTML = `
+                    <button onclick="openAuthModal()" class="px-3.5 py-1.5 rounded-xl text-xs md:text-sm font-bold bg-slate-900 hover:bg-slate-800 dark:bg-vibrant-blue dark:hover:bg-primary-dark text-white shadow-md hover:shadow-lg transition-all flex items-center gap-1.5 active:scale-95">
+                        <span class="material-symbols-outlined text-sm">login</span> Sign In
+                    </button>
+                `;
+            }
+        }
+
+        function openAuthModal() {
+            document.getElementById('auth-modal').classList.remove('hidden');
+            clearAuthError();
+        }
+
+        function closeAuthModal() {
+            document.getElementById('auth-modal').classList.add('hidden');
+        }
+
+        function switchAuthTab(tab) {
+            const loginForm = document.getElementById('auth-login-form');
+            const regForm = document.getElementById('auth-register-form');
+            const tabLogin = document.getElementById('tab-login');
+            const tabReg = document.getElementById('tab-register');
+
+            clearAuthError();
+
+            if (tab === 'login') {
+                loginForm.classList.remove('hidden');
+                regForm.classList.add('hidden');
+                tabLogin.className = "flex-1 py-1.5 rounded-lg text-center transition-all bg-white dark:bg-slate-700 shadow-sm text-vibrant-blue dark:text-primary-dark font-bold";
+                tabReg.className = "flex-1 py-1.5 rounded-lg text-center transition-all text-slate-500 hover:text-slate-700 dark:text-slate-400";
+            } else {
+                loginForm.classList.add('hidden');
+                regForm.classList.remove('hidden');
+                tabReg.className = "flex-1 py-1.5 rounded-lg text-center transition-all bg-white dark:bg-slate-700 shadow-sm text-vibrant-blue dark:text-primary-dark font-bold";
+                tabLogin.className = "flex-1 py-1.5 rounded-lg text-center transition-all text-slate-500 hover:text-slate-700 dark:text-slate-400";
+            }
+        }
+
+        function showAuthError(msg) {
+            const alertBox = document.getElementById('auth-error-alert');
+            const textEl = document.getElementById('auth-error-text');
+            textEl.innerText = msg;
+            alertBox.classList.remove('hidden');
+        }
+
+        function clearAuthError() {
+            document.getElementById('auth-error-alert').classList.add('hidden');
+        }
+
+        function togglePassVisibility(inputId) {
+            const el = document.getElementById(inputId);
+            if (el) {
+                el.type = el.type === 'password' ? 'text' : 'password';
+            }
+        }
+
+        async function handleLogin(e) {
+            e.preventDefault();
+            clearAuthError();
+            const username = document.getElementById('login-username').value.trim();
+            const password = document.getElementById('login-password').value.trim();
+
+            try {
+                const res = await fetch('/api/v1/auth/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username, password })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || "Login failed.");
+
+                localStorage.setItem('netassist_session_token', data.sessionToken);
+                currentUser = { username: data.username, role: data.role };
+                renderAuthHeader();
+                closeAuthModal();
+                clearCurrentChat();
+                await loadSavedConversations();
+                showToast(`Welcome back, ${data.username}!`, "success");
+            } catch (err) {
+                showAuthError(err.message);
+            }
+        }
+
+        async function handleRegister(e) {
+            e.preventDefault();
+            clearAuthError();
+            const username = document.getElementById('register-username').value.trim();
+            const password = document.getElementById('register-password').value.trim();
+            const role = document.getElementById('register-role').value;
+
+            try {
+                const res = await fetch('/api/v1/auth/register', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username, password, role })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || "Registration failed.");
+
+                localStorage.setItem('netassist_session_token', data.sessionToken);
+                currentUser = { username: data.username, role: data.role };
+                renderAuthHeader();
+                closeAuthModal();
+                clearCurrentChat();
+                await loadSavedConversations();
+                showToast(`Account '${data.username}' created!`, "success");
+            } catch (err) {
+                showAuthError(err.message);
+            }
+        }
+
+        async function handleLogout() {
+            try {
+                await fetch('/api/v1/auth/logout', {
+                    method: 'POST',
+                    headers: getAuthHeaders()
+                });
+            } catch (err) {}
+            localStorage.removeItem('netassist_session_token');
+            currentUser = null;
+            renderAuthHeader();
+            clearCurrentChat();
+            await loadSavedConversations();
+            showToast("Successfully signed out.", "success");
+        }
+
+        // --- Admin Dashboard Modal Controller ---
+        function openAdminDashboardModal() {
+            if (!currentUser || currentUser.role !== 'admin') {
+                showToast("Administrator privileges required.", "error");
+                return;
+            }
+            document.getElementById('admin-dashboard-modal').classList.remove('hidden');
+            loadAdminDashboardData();
+        }
+
+        function closeAdminDashboardModal() {
+            document.getElementById('admin-dashboard-modal').classList.add('hidden');
+        }
+
+        async function loadAdminDashboardData() {
+            try {
+                const res = await fetch('/api/v1/admin/dashboard', { headers: getAuthHeaders() });
+                if (!res.ok) throw new Error("Failed to load admin analytics.");
+                const payload = await res.json();
+                const d = payload.data;
+
+                // 1. KPI Stats
+                document.getElementById('dash-stat-total').innerText = d.totalQueries || 0;
+
+                const topIntent = Object.keys(d.intentDistribution || {})[0] || 'N/A';
+                document.getElementById('dash-stat-intent').innerText = topIntent;
+
+                const topVec = (d.topVectorTopics && d.topVectorTopics[0]) ? d.topVectorTopics[0].topic : 'N/A';
+                document.getElementById('dash-stat-vector').innerText = topVec;
+                document.getElementById('dash-stat-vector').title = topVec;
+
+                const topCol = (d.topColumns && d.topColumns[0]) ? d.topColumns[0].column : 'N/A';
+                document.getElementById('dash-stat-column').innerText = topCol;
+
+                // 2. Render Top Vector Topics List (Uniform Slate-Blue Styling)
+                const vecList = document.getElementById('dash-vector-topics-list');
+                vecList.innerHTML = '';
+                if (!d.topVectorTopics || d.topVectorTopics.length === 0) {
+                    vecList.innerHTML = '<p class="text-xs text-slate-400 py-4 text-center">No vector topics logged yet.</p>';
+                } else {
+                    const maxVec = d.topVectorTopics[0].count || 1;
+                    d.topVectorTopics.forEach(item => {
+                        const pct = Math.round((item.count / maxVec) * 100);
+                        vecList.innerHTML += `
+                            <div>
+                                <div class="flex justify-between text-xs font-semibold mb-1">
+                                    <span class="text-slate-700 dark:text-slate-300 truncate max-w-[80%]" title="${escapeHtml(item.topic)}">${escapeHtml(item.topic)}</span>
+                                    <span class="text-primary-dark font-mono font-bold">${item.count} hits</span>
+                                </div>
+                                <div class="w-full bg-slate-200/60 dark:bg-slate-800 h-2 rounded-full overflow-hidden">
+                                    <div class="bg-gradient-to-r from-primary to-vibrant-blue dark:from-primary-dark dark:to-cyan-400 h-full rounded-full transition-all duration-500" style="width: ${pct}%"></div>
+                                </div>
+                            </div>
+                        `;
+                    });
+                }
+
+                // 3. Render Top DB Columns List (Uniform Slate-Blue Styling)
+                const colList = document.getElementById('dash-columns-list');
+                colList.innerHTML = '';
+                if (!d.topColumns || d.topColumns.length === 0) {
+                    colList.innerHTML = '<p class="text-xs text-slate-400 py-4 text-center">No SQL columns accessed yet.</p>';
+                } else {
+                    const maxCol = d.topColumns[0].count || 1;
+                    d.topColumns.forEach(item => {
+                        const pct = Math.round((item.count / maxCol) * 100);
+                        colList.innerHTML += `
+                            <div>
+                                <div class="flex justify-between text-xs font-semibold mb-1">
+                                    <span class="text-slate-700 dark:text-slate-300 font-mono">${escapeHtml(item.column)}</span>
+                                    <span class="text-primary-dark font-mono font-bold">${item.count} queries</span>
+                                </div>
+                                <div class="w-full bg-slate-200/60 dark:bg-slate-800 h-2 rounded-full overflow-hidden">
+                                    <div class="bg-gradient-to-r from-primary to-vibrant-blue dark:from-primary-dark dark:to-cyan-400 h-full rounded-full transition-all duration-500" style="width: ${pct}%"></div>
+                                </div>
+                            </div>
+                        `;
+                    });
+                }
+
+                // 4. Render Recent Activity Table (Uniform Slate Badging)
+                const tbody = document.getElementById('dash-recent-logs-body');
+                tbody.innerHTML = '';
+                if (!d.recentLogs || d.recentLogs.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-slate-400">No activity logs recorded.</td></tr>';
+                } else {
+                    d.recentLogs.forEach(log => {
+                        tbody.innerHTML += `
+                            <tr class="hover:bg-slate-50/50 dark:hover:bg-slate-800/30 border-b border-slate-100 dark:border-slate-800/40">
+                                <td class="py-2.5 font-mono text-slate-400">#${log.id}</td>
+                                <td class="py-2.5 font-semibold text-slate-700 dark:text-slate-200">${escapeHtml(log.username)}</td>
+                                <td class="py-2.5 uppercase font-mono text-[10px] text-slate-400">${log.role}</td>
+                                <td class="py-2.5 text-slate-600 dark:text-slate-300 truncate max-w-xs" title="${escapeHtml(log.query)}">${escapeHtml(log.query)}</td>
+                                <td class="py-2.5"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold font-mono bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700">${log.intent}</span></td>
+                                <td class="py-2.5 font-mono text-slate-400 text-[11px]">${log.timestamp || ''}</td>
+                            </tr>
+                        `;
+                    });
+                }
+            } catch (err) {
+                showToast("Failed to load dashboard metrics.", "error");
+            }
+        }
+
+        // Initialize auth check on DOM load
+        document.addEventListener('DOMContentLoaded', checkAuthStatus);
     </script>
+
+    <!-- Auth Modal -->
+    <div id="auth-modal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm hidden transition-all duration-300">
+        <div class="glass-panel w-full max-w-md p-6 rounded-2xl shadow-2xl relative border border-white/20 dark:border-white/10 m-4 animate-scale-up">
+            <button onclick="closeAuthModal()" class="absolute top-4 right-4 text-slate-400 hover:text-slate-200 transition-colors">
+                <span class="material-symbols-outlined">close</span>
+            </button>
+            
+            <div class="flex items-center gap-3 mb-6">
+                <div class="w-10 h-10 rounded-xl bg-vibrant-blue/10 dark:bg-primary-dark/20 text-vibrant-blue dark:text-primary-dark flex items-center justify-center font-bold">
+                    <span class="material-symbols-outlined">lock</span>
+                </div>
+                <div>
+                    <h2 class="text-lg font-bold">Account Access</h2>
+                    <p class="text-xs text-slate-400">Sign in or create a NetAssist account</p>
+                </div>
+            </div>
+
+            <!-- Auth Tabs -->
+            <div class="flex bg-slate-100 dark:bg-slate-800/60 p-1 rounded-xl mb-5 text-sm font-semibold">
+                <button id="tab-login" onclick="switchAuthTab('login')" class="flex-1 py-1.5 rounded-lg text-center transition-all bg-white dark:bg-slate-700 shadow-sm text-vibrant-blue dark:text-primary-dark font-bold">Sign In</button>
+                <button id="tab-register" onclick="switchAuthTab('register')" class="flex-1 py-1.5 rounded-lg text-center transition-all text-slate-500 hover:text-slate-700 dark:text-slate-400">Register</button>
+            </div>
+
+            <!-- Error Alert -->
+            <div id="auth-error-alert" class="hidden mb-4 p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-600 dark:text-red-400 text-xs flex items-center gap-2">
+                <span class="material-symbols-outlined text-base">error</span>
+                <span id="auth-error-text">Error message</span>
+            </div>
+
+            <!-- Login Form -->
+            <form id="auth-login-form" onsubmit="handleLogin(event)" class="space-y-4">
+                <div>
+                    <label class="block text-xs font-semibold mb-1 text-slate-600 dark:text-slate-300">Username</label>
+                    <div class="relative">
+                        <span class="material-symbols-outlined absolute left-3 top-2.5 text-slate-400 text-sm">person</span>
+                        <input type="text" id="login-username" required placeholder="Enter your username" class="w-full pl-9 pr-3 py-2 text-sm rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 focus:outline-none focus:border-vibrant-blue dark:focus:border-primary-dark">
+                    </div>
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold mb-1 text-slate-600 dark:text-slate-300">Password</label>
+                    <div class="relative">
+                        <span class="material-symbols-outlined absolute left-3 top-2.5 text-slate-400 text-sm">key</span>
+                        <input type="password" id="login-password" required placeholder="Enter your password" class="w-full pl-9 pr-9 py-2 text-sm rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 focus:outline-none focus:border-vibrant-blue dark:focus:border-primary-dark">
+                        <button type="button" onclick="togglePassVisibility('login-password')" class="absolute right-3 top-2.5 text-slate-400 hover:text-slate-200">
+                            <span class="material-symbols-outlined text-sm">visibility</span>
+                        </button>
+                    </div>
+                </div>
+                <button type="submit" class="w-full py-2.5 rounded-xl bg-gradient-to-r from-primary to-vibrant-blue dark:from-primary-dark dark:to-cyan-500 text-white font-bold text-sm shadow-md hover:opacity-95 transition-all active:scale-[0.98]">
+                    Sign In
+                </button>
+            </form>
+
+            <!-- Register Form -->
+            <form id="auth-register-form" onsubmit="handleRegister(event)" class="space-y-4 hidden">
+                <div>
+                    <label class="block text-xs font-semibold mb-1 text-slate-600 dark:text-slate-300">Username</label>
+                    <div class="relative">
+                        <span class="material-symbols-outlined absolute left-3 top-2.5 text-slate-400 text-sm">person_add</span>
+                        <input type="text" id="register-username" required placeholder="Choose a username" class="w-full pl-9 pr-3 py-2 text-sm rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 focus:outline-none focus:border-vibrant-blue dark:focus:border-primary-dark">
+                    </div>
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold mb-1 text-slate-600 dark:text-slate-300">Password</label>
+                    <div class="relative">
+                        <span class="material-symbols-outlined absolute left-3 top-2.5 text-slate-400 text-sm">key</span>
+                        <input type="password" id="register-password" required placeholder="Choose a password" class="w-full pl-9 pr-9 py-2 text-sm rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 focus:outline-none focus:border-vibrant-blue dark:focus:border-primary-dark">
+                        <button type="button" onclick="togglePassVisibility('register-password')" class="absolute right-3 top-2.5 text-slate-400 hover:text-slate-200">
+                            <span class="material-symbols-outlined text-sm">visibility</span>
+                        </button>
+                    </div>
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold mb-1 text-slate-600 dark:text-slate-300">Account Role</label>
+                    <select id="register-role" class="w-full px-3 py-2 text-sm rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 focus:outline-none focus:border-vibrant-blue dark:focus:border-primary-dark">
+                        <option value="user">Standard User (Vector RAG & Contact only)</option>
+                        <option value="admin">Administrator (Full Access & DB Analytics)</option>
+                    </select>
+                </div>
+                <button type="submit" class="w-full py-2.5 rounded-xl bg-gradient-to-r from-primary to-vibrant-blue dark:from-primary-dark dark:to-cyan-500 text-white font-bold text-sm shadow-md hover:opacity-95 transition-all active:scale-[0.98]">
+                    Create Account
+                </button>
+            </form>
+        </div>
+    </div>
+
+    <!-- Admin Analytics Dashboard Modal -->
+    <div id="admin-dashboard-modal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-md hidden transition-all duration-300 p-4 md:p-8">
+        <div class="glass-panel w-full max-w-5xl h-[85vh] p-6 rounded-2xl shadow-2xl relative border border-white/20 dark:border-white/10 flex flex-col overflow-hidden animate-scale-up">
+            
+            <!-- Dashboard Header -->
+            <div class="flex justify-between items-center pb-4 border-b border-slate-200 dark:border-slate-800">
+                <div class="flex items-center gap-3">
+                    <div class="w-10 h-10 rounded-xl bg-primary/10 text-primary dark:text-primary-dark flex items-center justify-center font-bold">
+                        <span class="material-symbols-outlined">dashboard</span>
+                    </div>
+                    <div>
+                        <h2 class="text-xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-primary to-vibrant-blue dark:from-primary-dark dark:to-cyan-400">NetAssist Admin Intelligence Dashboard</h2>
+                        <p class="text-xs text-slate-400">Real-time Search Topic Analytics, Vector DB Usage & SQL Column Access Statistics</p>
+                    </div>
+                </div>
+                <div class="flex items-center gap-2">
+                    <button onclick="loadAdminDashboardData()" class="p-2 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 text-xs font-semibold flex items-center gap-1 transition-all">
+                        <span class="material-symbols-outlined text-sm">refresh</span> Refresh
+                    </button>
+                    <button onclick="closeAdminDashboardModal()" class="p-2 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-200">
+                        <span class="material-symbols-outlined">close</span>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Dashboard Body -->
+            <div class="flex-1 overflow-y-auto pt-6 space-y-6 pr-1" id="admin-dashboard-content">
+                <!-- Dynamic KPI Cards -->
+                <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+                    <div class="p-4 rounded-xl glass-panel border border-slate-200 dark:border-slate-800">
+                        <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Total Searches</span>
+                        <div class="text-2xl font-bold mt-1 text-slate-800 dark:text-slate-100" id="dash-stat-total">0</div>
+                        <span class="text-[10px] text-emerald-500 font-mono flex items-center gap-0.5 mt-1"><span class="material-symbols-outlined text-xs">trending_up</span> Logged Activity</span>
+                    </div>
+                    <div class="p-4 rounded-xl glass-panel border border-slate-200 dark:border-slate-800">
+                        <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Top Intent</span>
+                        <div class="text-xl font-bold mt-1 text-vibrant-blue dark:text-primary-dark truncate" id="dash-stat-intent">N/A</div>
+                        <span class="text-[10px] text-slate-400 font-mono mt-1 block">Most frequent route</span>
+                    </div>
+                    <div class="p-4 rounded-xl glass-panel border border-slate-200 dark:border-slate-800">
+                        <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Top Vector Topic</span>
+                        <div class="text-sm font-bold mt-1 text-primary-dark truncate" id="dash-stat-vector">N/A</div>
+                        <span class="text-[10px] text-slate-400 font-mono mt-1 block">ChromaDB Chunk</span>
+                    </div>
+                    <div class="p-4 rounded-xl glass-panel border border-slate-200 dark:border-slate-800">
+                        <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Top SQL Column</span>
+                        <div class="text-sm font-bold mt-1 text-primary-dark truncate" id="dash-stat-column">N/A</div>
+                        <span class="text-[10px] text-slate-400 font-mono mt-1 block">SQLite Field</span>
+                    </div>
+                </div>
+
+                <!-- Analytics Breakdown Grid -->
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <!-- Top Vector Topics -->
+                    <div class="p-5 rounded-2xl glass-panel border border-slate-200 dark:border-slate-800 flex flex-col">
+                        <h3 class="text-sm font-bold flex items-center gap-2 mb-4 text-slate-700 dark:text-slate-200">
+                            <span class="material-symbols-outlined text-primary-dark">dataset</span> Top Vector Topics Accessed (ChromaDB)
+                        </h3>
+                        <div id="dash-vector-topics-list" class="space-y-3 flex-1 overflow-y-auto max-h-56">
+                            <!-- Dynamic items -->
+                        </div>
+                    </div>
+
+                    <!-- Top Database Columns -->
+                    <div class="p-5 rounded-2xl glass-panel border border-slate-200 dark:border-slate-800 flex flex-col">
+                        <h3 class="text-sm font-bold flex items-center gap-2 mb-4 text-slate-700 dark:text-slate-200">
+                            <span class="material-symbols-outlined text-primary-dark">table_chart</span> Top Employee DB Columns Accessed (SQL)
+                        </h3>
+                        <div id="dash-columns-list" class="space-y-3 flex-1 overflow-y-auto max-h-56">
+                            <!-- Dynamic items -->
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Recent Search Activity Logs -->
+                <div class="p-5 rounded-2xl glass-panel border border-slate-200 dark:border-slate-800">
+                    <h3 class="text-sm font-bold flex items-center gap-2 mb-4 text-slate-700 dark:text-slate-200">
+                        <span class="material-symbols-outlined text-vibrant-blue">list_alt</span> Live Search Activity & Intent Log
+                    </h3>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left text-xs">
+                            <thead>
+                                <tr class="border-b border-slate-200 dark:border-slate-800 text-slate-400 font-mono">
+                                    <th class="pb-2">ID</th>
+                                    <th class="pb-2">User</th>
+                                    <th class="pb-2">Role</th>
+                                    <th class="pb-2">Query</th>
+                                    <th class="pb-2">Intent</th>
+                                    <th class="pb-2">Timestamp</th>
+                                </tr>
+                            </thead>
+                            <tbody id="dash-recent-logs-body" class="divide-y divide-slate-100 dark:divide-slate-800/50">
+                                <!-- Dynamic rows -->
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+            </div>
+        </div>
+    </div>
 </body>
 
 </html>

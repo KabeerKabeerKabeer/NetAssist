@@ -24,5 +24,14 @@ class AppSettings:
         # 4. Vector Database Configurations
         self.chromaCollectionName = os.getenv("CHROMA_COLLECTION_NAME", "netsolWebsite")
 
+        # 5. Email & Lead Generation Configurations
+        self.resendApiKey = os.getenv("RESEND_API_KEY", "")
+        self.sendgridApiKey = os.getenv("SENDGRID_API_KEY", "")
+        self.smtpServer = os.getenv("SMTP_SERVER", "smtp.gmail.com")
+        self.smtpPort = int(os.getenv("SMTP_PORT", 587))
+        self.senderEmail = os.getenv("SENDER_EMAIL", "")
+        self.senderPassword = os.getenv("SENDER_PASSWORD", "")
+        self.supportEmail = os.getenv("SUPPORT_EMAIL", "support@netsoltech.com")
+
 # Instantiate a single global configuration instance to share across modules
 settings = AppSettings()

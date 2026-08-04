@@ -22,4 +22,7 @@ class ChatbotState(TypedDict):
     errorLog: str
     retryCount: int
     entityCorrections: List[str]
+    leadData: Dict[str, Any]
+    columnsAccessed: List[str]
+    vectorTopicsAccessed: List[str]
     finalResponse: str

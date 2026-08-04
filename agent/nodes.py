@@ -4,6 +4,7 @@ from typing import Dict, Any, List
 from core.llmClient import invokeFlash, invokeFlashLite
 from core.config import settings
 from agent.state import ChatbotState
+from agent.lead_manager import leadManager
 
 # =====================================================================
 # 1. THE ROUTER NODE (Flash-Lite for Speed/Cost)
@@ -16,6 +17,7 @@ async def routeQueryNode(stateData: ChatbotState) -> Dict[str, Any]:
     """
     userQuery = stateData.get("userQuery")
     fileContext = stateData.get("fileContext", "")
+    chatHistory = stateData.get("chatHistory", [])
     
     if fileContext:
         print("[ROUTER] File context detected. Bypassing database routing.")
@@ -24,6 +26,16 @@ async def routeQueryNode(stateData: ChatbotState) -> Dict[str, Any]:
     # Check for simple greetings or chatbot meta-questions directly in Python for deterministic speed & accuracy
     import re
     clean_query = userQuery.lower().strip().replace("?", "").replace("!", "")
+
+    # Check for ongoing lead generation form or lead trigger request
+    if leadManager.is_lead_in_progress(chatHistory) or leadManager.is_lead_trigger(userQuery, chatHistory):
+        print("[ROUTER] Lead generation flow detected. Routing to LEAD_FORM.")
+        return {"queryIntent": "LEAD_FORM", "userQuery": userQuery}
+
+    # Check for direct contact inquiry or representative reachout request
+    if leadManager.is_contact_inquiry(userQuery):
+        print("[ROUTER] Direct contact inquiry detected. Routing to CONTACT.")
+        return {"queryIntent": "CONTACT", "userQuery": userQuery}
     
     # Meta phrases (substring matching is fine for multi-word phrases)
     meta_phrases = ["who are you", "what can you do", "what do you do", "your name", "introduce yourself", "how can you help"]
@@ -275,7 +287,7 @@ def executeSqlNode(stateData: ChatbotState) -> Dict[str, Any]:
     generatedSql = stateData.get("generatedSql", "")
     
     if not generatedSql:
-        return {"sqlResult": [], "errorLog": "No SQL was generated."}
+        return {"sqlResult": [], "columnsAccessed": [], "errorLog": "No SQL was generated."}
         
     try:
         conn = sqlite3.connect(settings.dbPath)
@@ -288,12 +300,12 @@ def executeSqlNode(stateData: ChatbotState) -> Dict[str, Any]:
         
         conn.close()
         
-        print(f"[DEBUG SQL SUCCESS] Returned {len(formattedResults)} rows.")
-        return {"sqlResult": formattedResults, "errorLog": ""}
+        print(f"[DEBUG SQL SUCCESS] Returned {len(formattedResults)} rows across columns: {columnNames}")
+        return {"sqlResult": formattedResults, "columnsAccessed": columnNames, "errorLog": ""}
         
     except Exception as e:
         print(f"[DEBUG SQL ERROR] Execution Failed: {str(e)}")
-        return {"sqlResult": [], "errorLog": str(e)}
+        return {"sqlResult": [], "columnsAccessed": [], "errorLog": str(e)}
 
 # =====================================================================
 # 4. THE VECTOR SEARCH NODE (ChromaDB Integration)
@@ -311,8 +323,15 @@ async def retrieveVectorNode(stateData: ChatbotState) -> Dict[str, Any]:
     queryVector = embeddingEngine.embed_query(vectorQuery)
     topMatches = queryVectorDatabase(queryVector=queryVector, topK=3)
     
+    vectorTopics = []
+    for match in topMatches:
+        if match.startswith("[Source: "):
+            src = match.split("]\n")[0].replace("[Source: ", "").strip()
+            if src and src not in vectorTopics:
+                vectorTopics.append(src)
+    
     # Store as List[str] to match state.py definition; synthesis node joins them
-    return {"retrievedContext": topMatches}
+    return {"retrievedContext": topMatches, "vectorTopicsAccessed": vectorTopics}
 
 # =====================================================================
 # 5. THE FINAL SYNTHESIS NODE (Flash)
@@ -325,7 +344,23 @@ async def synthesizeResponseNode(stateData: ChatbotState) -> Dict[str, Any]:
     """
     userQuery = stateData.get("userQuery")
     queryIntent = stateData.get("queryIntent")
+    chatHistory = stateData.get("chatHistory", [])
     
+    if queryIntent == "LEAD_FORM":
+        lead_reply = leadManager.process_turn(userQuery, chatHistory)
+        return {"finalResponse": lead_reply}
+
+    if queryIntent == "CONTACT":
+        contact_reply = (
+            "To connect with a **NETSOL Technologies** representative, you can reach out through our official channels:\n\n"
+            "*   **Global Headquarters (Lahore):** +92 (42) 111-44-88-00 | info@netsoltech.com\n"
+            "*   **USA Headquarters (Encino):** +1 (818) 222-9195\n"
+            "*   **UK Office (London):** +44 (0) 1403 282 300\n"
+            "*   **Official Portal:** [netsoltech.com/contact](https://netsoltech.com/contact)\n\n"
+            "Would you like me to collect your details and get you in touch with one of our representatives directly?"
+        )
+        return {"finalResponse": contact_reply}
+
     # 1. Catch assistant identity, capability, and greeting queries for custom answers
     import re
     clean_query = userQuery.lower().strip().replace("?", "").replace("!", "")
@@ -399,7 +434,7 @@ async def synthesizeResponseNode(stateData: ChatbotState) -> Dict[str, Any]:
     {contextPayload}
     
     CRITICAL FORMATTING RULES:
-    1. Be exceptionally direct, crisp, and brief. Do not use filler introductory phrases (e.g., "Based on the data...", "According to the database...").
+    1. Be exceptionally direct, crisp, and brief but dont be abrupt. Do not use filler introductory phrases (e.g., "Based on the data...", "According to the database...").
     2. Summarize core points or structural breakdowns using bullet points where possible.
     3. Limit the entire output block to a maximum of 3-4 sentences or a small bulleted list.
     4. If database/SQL results are empty or the query context cannot be resolved, explicitly state that the profile or information cannot be found in company records.

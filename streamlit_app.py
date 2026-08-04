@@ -8,10 +8,19 @@ from dotenv import load_dotenv
 # Load environment variables
 load_dotenv()
 
-# Import core structures
+# Import core structures & database setup
 from agent.graph import chatbotApp
 from agent.state import ChatbotState
+from agent.nodes import routeQueryNode
 from utils.fileExtractor import extractTextFromFile
+from core.database import setupDatabase, logSearchAnalytics
+from core.auth import validate_session, decode_jwt_token
+
+# Initialize database schema and seed accounts if needed
+try:
+    setupDatabase()
+except Exception as db_err:
+    print(f"[Streamlit DB Setup Warning] {db_err}")
 
 class StreamlitFileMock:
     def __init__(self, filename):
@@ -104,6 +113,17 @@ if component_value and component_value.get("timestamp", 0) > st.session_state.pr
     query = component_value["query"]
     timestamp = component_value["timestamp"]
     
+    # Extract user identity from session token or payload fallback
+    user_token = component_value.get("userToken", "")
+    username = component_value.get("username", "guest")
+    role = component_value.get("role", "user")
+
+    if user_token:
+        valid_sess = validate_session(user_token)
+        if valid_sess:
+            username = valid_sess.get("username", username)
+            role = valid_sess.get("role", role)
+
     # Process attached file text if present
     file_text = ""
     if "fileBase64" in component_value:
@@ -130,6 +150,8 @@ if component_value and component_value.get("timestamp", 0) > st.session_state.pr
         retrievedContext=[],
         errorLog="",
         retryCount=0,
+        columnsAccessed=[],
+        vectorTopicsAccessed=[],
         finalResponse=""
     )
     
@@ -144,11 +166,31 @@ if component_value and component_value.get("timestamp", 0) > st.session_state.pr
         if loop.is_closed():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
+
+        # 1. Determine Query Intent first for RBAC verification
+        routeResult = loop.run_until_complete(routeQueryNode(initialState))
+        determinedIntent = routeResult.get("queryIntent", "VECTOR")
+
+        # 2. RBAC Gate: Restrict standard 'user' role from accessing Employee Database (SQL / HYBRID)
+        if role != "admin" and determinedIntent in ["SQL", "HYBRID"]:
+            response = (
+                "🔒 **Access Restricted**: Your account role (**Employee / Standard User**) is authorized "
+                "to access Netsol Vector RAG and Contact Routing only. Accessing Employee Database records "
+                "(salaries, designations, profile data) requires **Administrator** privileges."
+            )
+            intent = determinedIntent
+            logSearchAnalytics(username, role, query, intent, [], [])
+        else:
+            # 3. Execute LangGraph Workflow for Authorized Queries
+            initialState["queryIntent"] = determinedIntent
+            finalState = loop.run_until_complete(chatbotApp.ainvoke(initialState))
+            response = finalState.get("finalResponse", "I am unable to answer that at the moment.")
+            intent = finalState.get("queryIntent", determinedIntent)
             
-        # Run the async invoker on the active thread loop
-        finalState = loop.run_until_complete(chatbotApp.ainvoke(initialState))
-        response = finalState.get("finalResponse", "I am unable to answer that at the moment.")
-        intent = finalState.get("queryIntent", "UNKNOWN")
+            cols = finalState.get("columnsAccessed", [])
+            vecs = finalState.get("vectorTopicsAccessed", [])
+            logSearchAnalytics(username, role, query, intent, cols, vecs)
+
     except Exception as e:
         response = f"Error processing query: {str(e)}"
         intent = "ERROR"
