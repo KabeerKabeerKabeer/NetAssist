@@ -917,11 +917,18 @@
             }, "*");
 
             let lastProcessedTimestamp = 0;
+            let lastProcessedAuthTimestamp = 0;
+
             window.addEventListener("message", (event) => {
                 const msg = event.data;
                 if (msg.type === "streamlit:render") {
                     const args = msg.args;
                     const timestamp = args.lastTimestamp || 0;
+
+                    if (args.authResponse && args.authResponse.timestamp > lastProcessedAuthTimestamp) {
+                        lastProcessedAuthTimestamp = args.authResponse.timestamp;
+                        handleStreamlitAuthResponse(args.authResponse);
+                    }
 
                     if (timestamp > lastProcessedTimestamp) {
                         lastProcessedTimestamp = timestamp;
@@ -1466,6 +1473,43 @@
         // =====================================================================
         let currentUser = null;
 
+        function parseJwtToken(token) {
+            if (!token || typeof token !== 'string') return null;
+            const parts = token.split('.');
+            if (parts.length !== 3) return null;
+            try {
+                const base64Url = parts[1];
+                const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+                const jsonPayload = decodeURIComponent(atob(base64).split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join(''));
+                const payload = JSON.parse(jsonPayload);
+                if (payload.exp && (Date.now() / 1000) > payload.exp) {
+                    localStorage.removeItem('netassist_session_token');
+                    return null;
+                }
+                return payload;
+            } catch (e) {
+                return null;
+            }
+        }
+
+        async function safeFetchJson(url, options = {}) {
+            const res = await fetch(url, options);
+            const contentType = res.headers.get("content-type") || "";
+            if (!res.ok || !contentType.includes("application/json")) {
+                let errText = "Server response error";
+                if (!contentType.includes("application/json")) {
+                    errText = "Route not available in current host environment.";
+                } else {
+                    try {
+                        const errData = await res.json();
+                        errText = errData.detail || errText;
+                    } catch (e) {}
+                }
+                throw new Error(errText);
+            }
+            return await res.json();
+        }
+
         function getAuthHeaders(extraHeaders = {}) {
             const token = localStorage.getItem('netassist_session_token');
             const headers = { ...extraHeaders };
@@ -1477,21 +1521,58 @@
         }
 
         async function checkAuthStatus() {
-            try {
-                const res = await fetch('/api/v1/auth/me', { headers: getAuthHeaders() });
-                if (res.ok) {
-                    const data = await res.json();
-                    if (data.authenticated) {
+            const token = localStorage.getItem('netassist_session_token');
+            const parsed = parseJwtToken(token);
+            if (parsed && parsed.sub) {
+                currentUser = {
+                    username: parsed.sub,
+                    role: parsed.role || 'user',
+                    userId: parsed.userId
+                };
+                renderAuthHeader();
+                return;
+            }
+
+            if (!isStreamlit) {
+                try {
+                    const data = await safeFetchJson('/api/v1/auth/me', { headers: getAuthHeaders() });
+                    if (data && data.authenticated) {
                         currentUser = data;
                         renderAuthHeader();
                         return;
                     }
-                }
-            } catch (err) {
-                console.warn("[Auth Check Error]", err);
+                } catch (err) {}
             }
+
             currentUser = null;
             renderAuthHeader();
+        }
+
+        function handleStreamlitAuthResponse(resp) {
+            if (!resp || !resp.action) return;
+            if (resp.action === "login" || resp.action === "register") {
+                if (resp.success) {
+                    localStorage.setItem('netassist_session_token', resp.sessionToken);
+                    currentUser = { username: resp.username, role: resp.role };
+                    renderAuthHeader();
+                    closeAuthModal();
+                    clearCurrentChat();
+                    loadSavedConversations();
+                    showToast(resp.action === 'login' ? `Welcome back, ${resp.username}!` : `Account '${resp.username}' created!`, "success");
+                } else {
+                    showAuthError(resp.message || "Authentication failed.");
+                }
+            } else if (resp.action === "admin_dashboard") {
+                if (resp.success) {
+                    renderDashboardMetricsUI(resp.data);
+                } else {
+                    showToast(resp.message || "Failed to load dashboard metrics.", "error");
+                }
+            } else if (resp.action === "get_user_chats") {
+                if (resp.success) {
+                    renderUserChatsListUI(resp.chats || []);
+                }
+            }
         }
 
         function renderAuthHeader() {
@@ -1580,14 +1661,22 @@
             const username = document.getElementById('login-username').value.trim();
             const password = document.getElementById('login-password').value.trim();
 
+            if (isStreamlit) {
+                sendToStreamlit({
+                    action: "login",
+                    username: username,
+                    password: password,
+                    timestamp: Date.now()
+                });
+                return;
+            }
+
             try {
-                const res = await fetch('/api/v1/auth/login', {
+                const data = await safeFetchJson('/api/v1/auth/login', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ username, password })
                 });
-                const data = await res.json();
-                if (!res.ok) throw new Error(data.detail || "Login failed.");
 
                 localStorage.setItem('netassist_session_token', data.sessionToken);
                 currentUser = { username: data.username, role: data.role };
@@ -1608,14 +1697,23 @@
             const password = document.getElementById('register-password').value.trim();
             const role = document.getElementById('register-role').value;
 
+            if (isStreamlit) {
+                sendToStreamlit({
+                    action: "register",
+                    username: username,
+                    password: password,
+                    role: role,
+                    timestamp: Date.now()
+                });
+                return;
+            }
+
             try {
-                const res = await fetch('/api/v1/auth/register', {
+                const data = await safeFetchJson('/api/v1/auth/register', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ username, password, role })
                 });
-                const data = await res.json();
-                if (!res.ok) throw new Error(data.detail || "Registration failed.");
 
                 localStorage.setItem('netassist_session_token', data.sessionToken);
                 currentUser = { username: data.username, role: data.role };
@@ -1630,12 +1728,14 @@
         }
 
         async function handleLogout() {
-            try {
-                await fetch('/api/v1/auth/logout', {
-                    method: 'POST',
-                    headers: getAuthHeaders()
-                });
-            } catch (err) {}
+            if (!isStreamlit) {
+                try {
+                    await fetch('/api/v1/auth/logout', {
+                        method: 'POST',
+                        headers: getAuthHeaders()
+                    });
+                } catch (err) {}
+            }
             localStorage.removeItem('netassist_session_token');
             currentUser = null;
             renderAuthHeader();
@@ -1659,92 +1759,102 @@
         }
 
         async function loadAdminDashboardData() {
+            if (isStreamlit) {
+                sendToStreamlit({
+                    action: "admin_dashboard",
+                    timestamp: Date.now()
+                });
+                return;
+            }
+
             try {
-                const res = await fetch('/api/v1/admin/dashboard', { headers: getAuthHeaders() });
-                if (!res.ok) throw new Error("Failed to load admin analytics.");
-                const payload = await res.json();
-                const d = payload.data;
-
-                // 1. KPI Stats
-                document.getElementById('dash-stat-total').innerText = d.totalQueries || 0;
-
-                const topIntent = Object.keys(d.intentDistribution || {})[0] || 'N/A';
-                document.getElementById('dash-stat-intent').innerText = topIntent;
-
-                const topVec = (d.topVectorTopics && d.topVectorTopics[0]) ? d.topVectorTopics[0].topic : 'N/A';
-                document.getElementById('dash-stat-vector').innerText = topVec;
-                document.getElementById('dash-stat-vector').title = topVec;
-
-                const topCol = (d.topColumns && d.topColumns[0]) ? d.topColumns[0].column : 'N/A';
-                document.getElementById('dash-stat-column').innerText = topCol;
-
-                // 2. Render Top Vector Topics List (Uniform Slate-Blue Styling)
-                const vecList = document.getElementById('dash-vector-topics-list');
-                vecList.innerHTML = '';
-                if (!d.topVectorTopics || d.topVectorTopics.length === 0) {
-                    vecList.innerHTML = '<p class="text-xs text-slate-400 py-4 text-center">No vector topics logged yet.</p>';
-                } else {
-                    const maxVec = d.topVectorTopics[0].count || 1;
-                    d.topVectorTopics.forEach(item => {
-                        const pct = Math.round((item.count / maxVec) * 100);
-                        vecList.innerHTML += `
-                            <div>
-                                <div class="flex justify-between text-xs font-semibold mb-1">
-                                    <span class="text-slate-700 dark:text-slate-300 truncate max-w-[80%]" title="${escapeHtml(item.topic)}">${escapeHtml(item.topic)}</span>
-                                    <span class="text-primary-dark font-mono font-bold">${item.count} hits</span>
-                                </div>
-                                <div class="w-full bg-slate-200/60 dark:bg-slate-800 h-2 rounded-full overflow-hidden">
-                                    <div class="bg-gradient-to-r from-primary to-vibrant-blue dark:from-primary-dark dark:to-cyan-400 h-full rounded-full transition-all duration-500" style="width: ${pct}%"></div>
-                                </div>
-                            </div>
-                        `;
-                    });
-                }
-
-                // 3. Render Top DB Columns List (Uniform Slate-Blue Styling)
-                const colList = document.getElementById('dash-columns-list');
-                colList.innerHTML = '';
-                if (!d.topColumns || d.topColumns.length === 0) {
-                    colList.innerHTML = '<p class="text-xs text-slate-400 py-4 text-center">No SQL columns accessed yet.</p>';
-                } else {
-                    const maxCol = d.topColumns[0].count || 1;
-                    d.topColumns.forEach(item => {
-                        const pct = Math.round((item.count / maxCol) * 100);
-                        colList.innerHTML += `
-                            <div>
-                                <div class="flex justify-between text-xs font-semibold mb-1">
-                                    <span class="text-slate-700 dark:text-slate-300 font-mono">${escapeHtml(item.column)}</span>
-                                    <span class="text-primary-dark font-mono font-bold">${item.count} queries</span>
-                                </div>
-                                <div class="w-full bg-slate-200/60 dark:bg-slate-800 h-2 rounded-full overflow-hidden">
-                                    <div class="bg-gradient-to-r from-primary to-vibrant-blue dark:from-primary-dark dark:to-cyan-400 h-full rounded-full transition-all duration-500" style="width: ${pct}%"></div>
-                                </div>
-                            </div>
-                        `;
-                    });
-                }
-
-                // 4. Render Recent Activity Table (Uniform Slate Badging)
-                const tbody = document.getElementById('dash-recent-logs-body');
-                tbody.innerHTML = '';
-                if (!d.recentLogs || d.recentLogs.length === 0) {
-                    tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-slate-400">No activity logs recorded.</td></tr>';
-                } else {
-                    d.recentLogs.forEach(log => {
-                        tbody.innerHTML += `
-                            <tr class="hover:bg-slate-50/50 dark:hover:bg-slate-800/30 border-b border-slate-100 dark:border-slate-800/40">
-                                <td class="py-2.5 font-mono text-slate-400">#${log.id}</td>
-                                <td class="py-2.5 font-semibold text-slate-700 dark:text-slate-200">${escapeHtml(log.username)}</td>
-                                <td class="py-2.5 uppercase font-mono text-[10px] text-slate-400">${log.role}</td>
-                                <td class="py-2.5 text-slate-600 dark:text-slate-300 truncate max-w-xs" title="${escapeHtml(log.query)}">${escapeHtml(log.query)}</td>
-                                <td class="py-2.5"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold font-mono bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700">${log.intent}</span></td>
-                                <td class="py-2.5 font-mono text-slate-400 text-[11px]">${log.timestamp || ''}</td>
-                            </tr>
-                        `;
-                    });
-                }
+                const payload = await safeFetchJson('/api/v1/admin/dashboard', { headers: getAuthHeaders() });
+                renderDashboardMetricsUI(payload.data);
             } catch (err) {
-                showToast("Failed to load dashboard metrics.", "error");
+                showToast(err.message || "Failed to load dashboard metrics.", "error");
+            }
+        }
+
+        function renderDashboardMetricsUI(d) {
+            if (!d) return;
+
+            // 1. KPI Stats
+            document.getElementById('dash-stat-total').innerText = d.totalQueries || 0;
+
+            const topIntent = Object.keys(d.intentDistribution || {})[0] || 'N/A';
+            document.getElementById('dash-stat-intent').innerText = topIntent;
+
+            const topVec = (d.topVectorTopics && d.topVectorTopics[0]) ? d.topVectorTopics[0].topic : 'N/A';
+            document.getElementById('dash-stat-vector').innerText = topVec;
+            document.getElementById('dash-stat-vector').title = topVec;
+
+            const topCol = (d.topColumns && d.topColumns[0]) ? d.topColumns[0].column : 'N/A';
+            document.getElementById('dash-stat-column').innerText = topCol;
+
+            // 2. Render Top Vector Topics List (Uniform Slate-Blue Styling)
+            const vecList = document.getElementById('dash-vector-topics-list');
+            vecList.innerHTML = '';
+            if (!d.topVectorTopics || d.topVectorTopics.length === 0) {
+                vecList.innerHTML = '<p class="text-xs text-slate-400 py-4 text-center">No vector topics logged yet.</p>';
+            } else {
+                const maxVec = d.topVectorTopics[0].count || 1;
+                d.topVectorTopics.forEach(item => {
+                    const pct = Math.round((item.count / maxVec) * 100);
+                    vecList.innerHTML += `
+                        <div>
+                            <div class="flex justify-between text-xs font-semibold mb-1">
+                                <span class="text-slate-700 dark:text-slate-300 truncate max-w-[80%]" title="${escapeHtml(item.topic)}">${escapeHtml(item.topic)}</span>
+                                <span class="text-primary-dark font-mono font-bold">${item.count} hits</span>
+                            </div>
+                            <div class="w-full bg-slate-200/60 dark:bg-slate-800 h-2 rounded-full overflow-hidden">
+                                <div class="bg-gradient-to-r from-primary to-vibrant-blue dark:from-primary-dark dark:to-cyan-400 h-full rounded-full transition-all duration-500" style="width: ${pct}%"></div>
+                            </div>
+                        </div>
+                    `;
+                });
+            }
+
+            // 3. Render Top DB Columns List (Uniform Slate-Blue Styling)
+            const colList = document.getElementById('dash-columns-list');
+            colList.innerHTML = '';
+            if (!d.topColumns || d.topColumns.length === 0) {
+                colList.innerHTML = '<p class="text-xs text-slate-400 py-4 text-center">No SQL columns accessed yet.</p>';
+            } else {
+                const maxCol = d.topColumns[0].count || 1;
+                d.topColumns.forEach(item => {
+                    const pct = Math.round((item.count / maxCol) * 100);
+                    colList.innerHTML += `
+                        <div>
+                            <div class="flex justify-between text-xs font-semibold mb-1">
+                                <span class="text-slate-700 dark:text-slate-300 font-mono">${escapeHtml(item.column)}</span>
+                                <span class="text-primary-dark font-mono font-bold">${item.count} queries</span>
+                            </div>
+                            <div class="w-full bg-slate-200/60 dark:bg-slate-800 h-2 rounded-full overflow-hidden">
+                                <div class="bg-gradient-to-r from-primary to-vibrant-blue dark:from-primary-dark dark:to-cyan-400 h-full rounded-full transition-all duration-500" style="width: ${pct}%"></div>
+                            </div>
+                        </div>
+                    `;
+                });
+            }
+
+            // 4. Render Recent Activity Table (Uniform Slate Badging)
+            const tbody = document.getElementById('dash-recent-logs-body');
+            tbody.innerHTML = '';
+            if (!d.recentLogs || d.recentLogs.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-slate-400">No activity logs recorded.</td></tr>';
+            } else {
+                d.recentLogs.forEach(log => {
+                    tbody.innerHTML += `
+                        <tr class="hover:bg-slate-50/50 dark:hover:bg-slate-800/30 border-b border-slate-100 dark:border-slate-800/40">
+                            <td class="py-2.5 font-mono text-slate-400">#${log.id}</td>
+                            <td class="py-2.5 font-semibold text-slate-700 dark:text-slate-200">${escapeHtml(log.username)}</td>
+                            <td class="py-2.5 uppercase font-mono text-[10px] text-slate-400">${log.role}</td>
+                            <td class="py-2.5 text-slate-600 dark:text-slate-300 truncate max-w-xs" title="${escapeHtml(log.query)}">${escapeHtml(log.query)}</td>
+                            <td class="py-2.5"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold font-mono bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700">${log.intent}</span></td>
+                            <td class="py-2.5 font-mono text-slate-400 text-[11px]">${log.timestamp || ''}</td>
+                        </tr>
+                    `;
+                });
             }
         }
 
