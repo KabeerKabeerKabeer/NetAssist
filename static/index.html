@@ -329,12 +329,6 @@
                     class="text-lg md:text-xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-primary to-vibrant-blue dark:from-primary-dark dark:to-cyan-400">
                     NetAssist
                 </h1>
-                <div class="hidden sm:flex items-center gap-1.5 mt-0.5">
-                    <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                    <span
-                        class="text-[10px] uppercase font-mono tracking-widest text-emerald-600 dark:text-emerald-400 font-semibold">RAG
-                        Node Active</span>
-                </div>
             </div>
         </div>
 
@@ -791,26 +785,9 @@
                 // Parse markdown to HTML
                 let parsedHTML = marked.parse(text);
 
-                let metadataHtml = '';
-                if (metadata) {
-                    metadataHtml = `
-                        <div class="flex flex-wrap gap-2 mt-2 font-mono text-[10px]">
-                            <span class="px-2 py-0.5 rounded-full bg-vibrant-blue/10 dark:bg-primary-dark/10 text-vibrant-blue dark:text-primary-dark border border-vibrant-blue/20">
-                                Intent: ${metadata.intent}
-                            </span>
-                            ${metadata.retryCount > 0 ? `
-                                <span class="px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-500 border border-amber-500/20">
-                                    Retries: ${metadata.retryCount}
-                                </span>
-                            ` : ''}
-                        </div>
-                    `;
-                }
-
                 messageDiv.innerHTML = `
                     <div class="px-4 py-3 rounded-2xl rounded-tl-sm glass-panel text-sm prose-custom w-full border border-primary/60 dark:border-primary-dark/50 shadow-[0_8px_30px_rgba(0,92,152,0.18),_0_0_16px_rgba(27,117,187,0.3)] dark:shadow-[0_12px_36px_rgba(0,0,0,0.45),_0_0_16px_rgba(14,165,233,0.34)]">
                         ${parsedHTML}
-                        ${metadataHtml}
                     </div>
                     <div class="flex items-center gap-2 px-1 mt-0.5">
                         <span class="text-[10px] text-slate-400 dark:text-slate-500 font-mono">${timeString}</span>
